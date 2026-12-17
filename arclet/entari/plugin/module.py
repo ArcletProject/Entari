@@ -354,7 +354,7 @@ class PluginLoader(SourceFileLoader):
         setattr(module, "__plugin__", plugin)
 
         def _abort(plug: Plugin):
-            plug.dispose(replacing=self.staged)
+            plug.dispose(replacing=self.staged, rollback=True)
 
         # enter plugin context
         token = current_plugin.set(plugin)

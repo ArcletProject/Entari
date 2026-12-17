@@ -17,6 +17,8 @@ try:
 except ModuleNotFoundError:
     raise ImportError("Please install `watchfiles` first. Install with `pip install arclet-entari[reload]`")
 
+from arclet.letoderea import publish
+
 from arclet.entari import add_service, metadata, plugin_config
 from arclet.entari.config import BasicConfModel, EntariConfig, model_field
 from arclet.entari.event.plugin import ModuleReload
@@ -30,7 +32,6 @@ from arclet.entari.plugin import (
 from arclet.entari.plugin.apply import applier
 from arclet.entari.plugin.swap import classify, swap_functions
 from arclet.entari.utils import escape_tag
-from arclet.letoderea import publish
 
 # declare_static()
 loguru_logger.disable("watchfiles.main")

@@ -306,12 +306,12 @@ class Plugin:
             publish(PluginLoadedSuccess(self.id))
         except (ImportError, RegisterNotInPluginError, StaticPluginDispatchError, ReusablePluginError) as e:
             log.plugin.error(f"failed to load plugin <blue>{self.id!r}</blue>: {e.args[0]}")
-            self.dispose()
+            self.dispose(rollback=True)
             publish(PluginLoadedFailed(self.id, e))
             raise
         except Exception as e:
             log.plugin.exception(f"failed to load plugin <blue>{self.id!r}</blue> caused by {e!r}", exc_info=e)
-            self.dispose()
+            self.dispose(rollback=True)
             publish(PluginLoadedFailed(self.id, e))
             raise
         finally:
@@ -447,10 +447,11 @@ class Plugin:
 
         return add_task(_clean(_services))
 
-    def dispose(self, *, is_cleanup: bool = False, replacing: bool = False):
+    def dispose(self, *, is_cleanup: bool = False, replacing: bool = False, rollback: bool = False):
         """拆卸插件
 
         replacing=True 表示是重载插件下的卸载（reload_plugin/reload_subplugin）
+        rollback=True 表示是加载失败后的回滚，不级联停用其它存活插件
         """
         if not is_cleanup and self.is_static:
             # static plugin can only be disposed in cleanup phase
@@ -488,7 +489,7 @@ class Plugin:
                 if _was_staged:
                     # 暂存树中止：只拆本事务新建的子插件，同 id 的旧子插件仍在 plugins 中
                     if staged := plugin_service._staged.get(subplug):
-                        tasks.update(staged.dispose(is_cleanup=is_cleanup, replacing=replacing))
+                        tasks.update(staged.dispose(is_cleanup=is_cleanup, replacing=replacing, rollback=rollback))
                     # 只清理真正新建子插件的归属映射；旧子插件的映射必须保留
                     if subplug not in plugin_service.plugins:
                         plugin_service._subplugined.pop(subplug, None)
@@ -496,13 +497,19 @@ class Plugin:
                 if subplug not in plugin_service.plugins:
                     if subplug in plugin_service._staged:
                         tasks.update(
-                            plugin_service._staged[subplug].dispose(is_cleanup=is_cleanup, replacing=replacing)
+                            plugin_service._staged[subplug].dispose(
+                                is_cleanup=is_cleanup, replacing=replacing, rollback=rollback
+                            )
                         )
                     else:
                         plugin_service._subplugined.pop(subplug, None)
                     continue
                 try:
-                    tasks.update(plugin_service.plugins[subplug].dispose(is_cleanup=is_cleanup, replacing=replacing))
+                    tasks.update(
+                        plugin_service.plugins[subplug].dispose(
+                            is_cleanup=is_cleanup, replacing=replacing, rollback=rollback
+                        )
+                    )
                     plugin_service._subplugined.pop(subplug, None)
                 except Exception as e:
                     log.plugin.error(f"failed to dispose sub-plugin <r>{subplug}</r> caused by {e!r}")
@@ -527,27 +534,33 @@ class Plugin:
                 if not plugin_service.referents[strip_ref] and strip_ref not in plugin_service._direct_plugins:
                     # if no more referents, remove it
                     try:
-                        tasks.update(plugin_service.plugins[ref].dispose(is_cleanup=is_cleanup))
+                        tasks.update(plugin_service.plugins[ref].dispose(is_cleanup=is_cleanup, rollback=rollback))
                     except Exception as e:
                         log.plugin.error(f"failed to dispose referent plugin <r>{ref}</r> caused by {e!r}")
                         plugin_service.plugins.pop(ref, None)
-            # bindings-only 依赖方在卸载时同样需要停用，否则 A 永久卸载后其持有僵尸绑定继续运行
-            _dependents = set(plugin_service.referents[self.path])
-            _dependents.update(plugin_service.dependents_of(self.path, ensure=True))
-            for ret in _dependents:
-                if ret not in plugin_service.plugins:
-                    continue
-                if (
-                    ret in plugin_service._subplugined
-                    and self.id in plugin_service._subplugined
-                    and plugin_service._subplugined[ret] == plugin_service._subplugined[self.id]
-                ):
-                    continue
-                tasks.update(plugin_service.plugins[ret].disable())
+            if not rollback:
+                # bindings-only 依赖方在卸载时同样需要停用，否则 A 永久卸载后其持有僵尸绑定继续运行
+                _dependents = set(plugin_service.referents[self.path])
+                _dependents.update(plugin_service.dependents_of(self.path, ensure=True))
+                for ret in _dependents:
+                    if ret not in plugin_service.plugins:
+                        continue
+                    if (
+                        ret in plugin_service._subplugined
+                        and self.id in plugin_service._subplugined
+                        and plugin_service._subplugined[ret] == plugin_service._subplugined[self.id]
+                    ):
+                        continue
+                    tasks.update(plugin_service.plugins[ret].disable())
         tasks.update(self._scope.dispose())
         self._scope.propagators.clear()
         if not _was_staged:
             plugin_service.bindings.pop(self.id, None)
+        if rollback and self.id in plugin_service._subplugined:
+            parent_id = plugin_service._subplugined.pop(self.id, None)
+            parent = plugin_service.plugins.get(parent_id) if parent_id else None
+            if parent is not None and not parent._is_disposed and self.id in parent.subplugins:
+                parent.subplugins.remove(self.id)
         # 暂存插件的 id 与存活插件相同，只能从 _staged 移除，不可删除 plugins 中的存活插件
         if _was_staged:
             plugin_service._staged.pop(self.id, None)
