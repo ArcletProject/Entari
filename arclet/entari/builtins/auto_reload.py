@@ -19,6 +19,7 @@ except ModuleNotFoundError:
 
 from arclet.entari import add_service, metadata, plugin_config
 from arclet.entari.config import BasicConfModel, EntariConfig, model_field
+from arclet.entari.event.plugin import ModuleReload
 from arclet.entari.logger import log
 from arclet.entari.plugin import (
     Plugin,
@@ -29,6 +30,7 @@ from arclet.entari.plugin import (
 from arclet.entari.plugin.apply import applier
 from arclet.entari.plugin.swap import classify, swap_functions
 from arclet.entari.utils import escape_tag
+from arclet.letoderea import publish
 
 # declare_static()
 loguru_logger.disable("watchfiles.main")
@@ -136,14 +138,17 @@ class Watcher(Service):
             return []
         plugins = ", ".join(sorted(dependents))
         logger.debug(f"Reloading upstream module <y>{module_name!r}</y>, affected plugins: <red>{plugins}</red>")
+        affected = tuple(sorted(dependents))
         try:
             importlib.reload(mod)
         except Exception as e:
             logger.error(f"Failed to reload upstream module <blue>{module_name!r}</blue>: {e!r}")
+            publish(ModuleReload(module_name, "upstream", "upstream", False, e, affected))
             return []
+        publish(ModuleReload(module_name, "upstream", "upstream", True, affected=affected))
         reloaded: list[str] = []
         for dep_id in plugin_service.topo_dependents(set(dependents)):
-            result = await applier.reload(dep_id)
+            result = await applier.reload(dep_id, reason="upstream")
             if result:
                 reloaded.append(dep_id)
             else:
@@ -208,7 +213,7 @@ class Watcher(Service):
                     logger.debug(f"Hot swap functions in <y>{pid!r}</y> failed, falling back to full reload.")
                 _conf = plugin.config.copy()
                 del plugin
-                if res := await applier.reload(pid, _conf):
+                if res := await applier.reload(pid, _conf, reason="auto_reload"):
                     logger.info(f"Reloaded <blue>{pid!r}</blue>")
                     self.fail.pop(file_path, None)
                 else:

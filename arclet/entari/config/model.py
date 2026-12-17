@@ -148,3 +148,4 @@ class FailEntry:
     file: str
     """插件模块文件，作为 fail map 的 key"""
     message: str = ""
+    reason: str = "auto_reload"

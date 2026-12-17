@@ -9,7 +9,7 @@ from arclet.letoderea.scope import _scopes
 
 from ..config import EntariConfig
 from ..event.lifespan import Ready
-from ..event.plugin import PluginLoadedFailed
+from ..event.plugin import ModuleReload, PluginLoadedFailed
 from ..exceptions import RegisterNotInPluginError, ReusablePluginError, StaticPluginDispatchError
 from ..logger import log
 from .model import Plugin, current_plugin
@@ -187,8 +187,10 @@ def _cascade_dep(dep_id: str, referent_set: set[str], recursive_guard: set[str])
     _unload_for_reload(dep_id)
     if not (result := load_plugin(dep_id)):
         referent_set.add(dep_id)
+        publish(ModuleReload(dep_id, "plugin", "cascade", False, result.error))
     else:
         publish(Ready(), result.plugin._scope)
+        publish(ModuleReload(result.plugin.id, "plugin", "cascade", True))
         recursive_guard.add(dep_id)
 
 
@@ -494,15 +496,19 @@ def _collect_subtree(plugin: Plugin) -> list[str]:
     return ids
 
 
-async def reload_plugin(path: str, conf: dict | None = None) -> _LoadResult:
+async def reload_plugin(path: str, conf: dict | None = None, *, reason: str = "manual") -> _LoadResult:
     """原子重载：导入失败时旧插件继续运行；成功后处理依赖方"""
     path = path.replace("::", "arclet.entari.builtins.")
     while path in plugin_service._subplugined:
         path = plugin_service._subplugined[path]
     if not (plugin := find_plugin(path)):
-        return _LoadResult(error=RuntimeError(f"plugin {path!r} not found"))
+        error = RuntimeError(f"plugin {path!r} not found")
+        publish(ModuleReload(path, "plugin", reason, False, error))
+        return _LoadResult(error=error)
     if plugin.is_static:
-        return _LoadResult(error=RuntimeError(f"plugin {path!r} is static and cannot be reloaded"))
+        error = RuntimeError(f"plugin {path!r} is static and cannot be reloaded")
+        publish(ModuleReload(plugin.id, "plugin", reason, False, error))
+        return _LoadResult(error=error)
     _conf = conf if conf is not None else plugin.config.copy()
     old_subplugins = _collect_subtree(plugin)
     old_sys_entries = _snapshot_sys_entries(path)
@@ -515,6 +521,7 @@ async def reload_plugin(path: str, conf: dict | None = None) -> _LoadResult:
         # otherwise the old plugin is still running but cannot be re-imported
         _restore_sys_entries(path, old_sys_entries)
         log.plugin.error(f"failed to load staged plugin <blue>{path!r}</blue>, old plugin keeps running")
+        publish(ModuleReload(plugin.id, "plugin", reason, False, result.error))
         return result
     if tasks := plugin.dispose(replacing=True):
         await asyncio.wait(tasks)
@@ -534,11 +541,12 @@ async def reload_plugin(path: str, conf: dict | None = None) -> _LoadResult:
             log.plugin.error(f"cannot restore sub-plugin <r>{sub_id!r}</r>: module not found")
             continue
         log.plugin.debug(f"restored sub-plugin <y>{sub_id!r}</y> not re-imported by staged reload")
+    publish(ModuleReload(new_plugin.id, "plugin", reason, True))
     _handle_dependents(new_plugin)
     return result
 
 
-async def reload_subplugin(path: str, conf: dict | None = None) -> _LoadResult:
+async def reload_subplugin(path: str, conf: dict | None = None, *, reason: str = "manual") -> _LoadResult:
     """子插件粒度重载：仅替换子插件自身，父插件与兄弟经绑定索引重绑
 
     父插件在模块层使用该子插件名字（基类/模块级装饰器/顶层实例化）→ 回退整树重载；
@@ -546,13 +554,15 @@ async def reload_subplugin(path: str, conf: dict | None = None) -> _LoadResult:
     """
     path = path.replace("::", "arclet.entari.builtins.")
     if path not in plugin_service.plugins or path not in plugin_service._subplugined:
-        return _LoadResult(error=RuntimeError(f"sub-plugin {path!r} not found"))
+        error = RuntimeError(f"sub-plugin {path!r} not found")
+        publish(ModuleReload(path, "plugin", reason, False, error))
+        return _LoadResult(error=error)
     plugin = plugin_service.plugins[path]
     parent_id = plugin_service._subplugined[path]
     parent = plugin_service.plugins.get(parent_id)
     if parent and _uses_module_level(parent, path):
         log.plugin.debug(f"parent <y>{parent_id!r}</y> uses <y>{path!r}</y> at module level, full tree reload")
-        return await reload_plugin(parent_id, parent.config.copy())
+        return await reload_plugin(parent_id, parent.config.copy(), reason=reason)
     _conf = conf if conf is not None else plugin.config.copy()
     old_sys_entries = _snapshot_sys_entries(path)
     log.plugin.debug(f"staged loading sub-plugin <y>{path!r}</y>, old sub-plugin keeps running until swap")
@@ -561,17 +571,19 @@ async def reload_subplugin(path: str, conf: dict | None = None) -> _LoadResult:
     except Exception as e:
         await _discard_staged_state(path)
         _restore_sys_entries(path, old_sys_entries)
+        publish(ModuleReload(plugin.id, "plugin", reason, False, e))
         return _LoadResult(error=e)
     if not mod:
         await _discard_staged_state(path)
         _restore_sys_entries(path, old_sys_entries)
         log.plugin.error(f"failed to load staged sub-plugin <blue>{path!r}</blue>, old sub-plugin keeps running")
-        return _LoadResult(
-            error=RuntimeError(f"failed to load staged sub-plugin {path!r}, old sub-plugin keeps running")
-        )
+        error = RuntimeError(f"failed to load staged sub-plugin {path!r}, old sub-plugin keeps running")
+        publish(ModuleReload(plugin.id, "plugin", reason, False, error))
+        return _LoadResult(error=error)
     if tasks := plugin.dispose(replacing=True):
         await asyncio.wait(tasks)
     new_plugin = mod.__plugin__  # type: ignore
     promote_staged(new_plugin)
+    publish(ModuleReload(new_plugin.id, "plugin", reason, True))
     _handle_dependents(new_plugin)
     return _LoadResult(plugin=new_plugin)

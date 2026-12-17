@@ -77,11 +77,11 @@ class ConfigApplier:
                 return True
         return False
 
-    async def reload(self, plugin_id: str, config: dict[str, Any] | None = None):
+    async def reload(self, plugin_id: str, config: dict[str, Any] | None = None, *, reason: str = "manual"):
         async with self.lock_for(plugin_id):
             if plugin_id in plugin_service._subplugined:
-                return await reload_subplugin(plugin_id, config)
-            return await reload_plugin(plugin_id, config)
+                return await reload_subplugin(plugin_id, config, reason=reason)
+            return await reload_plugin(plugin_id, config, reason=reason)
 
     async def apply(self, path: str | Path | None = None, *, source="unknown", force=True) -> ApplyReport:
         if not hasattr(EntariConfig, "instance"):
@@ -154,7 +154,7 @@ class ConfigApplier:
 
         log.config.info(f"Detected change in {file_path!r} which failed to reload, retrying...")
         try:
-            result = await self.reload(entry.plugin_id, deepcopy(entry.config))
+            result = await self.reload(entry.plugin_id, deepcopy(entry.config), reason=entry.reason)
         except Exception as e:
             log.config.error(f"Failed to reload <blue>{entry.plugin_id!r}</blue>: {e!r}")
             return False
@@ -328,7 +328,7 @@ class ConfigApplier:
 
         log.config.info(f"Detected config of <blue>{pid!r}</blue> changed, reloading...")
         try:
-            result = await self.reload(pid, deepcopy(new_raw))
+            result = await self.reload(pid, deepcopy(new_raw), reason="config")
         except Exception as exc:
             log.config.error(f"Failed to reload <blue>{name!r}</blue>: {exc!r}")
             report.errors.append(ApplyError(pid, f"reload failed: {exc}", exc))
@@ -352,6 +352,7 @@ class ConfigApplier:
             config=deepcopy(conf),
             file=key,
             message=str(exc),
+            reason="config",
         )
 
     def _clear_fail(self, pid: str) -> None:
