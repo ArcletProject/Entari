@@ -28,23 +28,40 @@ class Binding(NamedTuple):
 
 class ServiceWaiters:
     def __init__(self):
-        self._futures: dict[str, asyncio.Future] = {}
+        self._futures: dict[str, asyncio.Future[bool]] = {}
+        self._assigned: set[str] = set()
 
     def assign(self, service_id: str):
-        if service_id not in self._futures:
-            self._futures[service_id] = asyncio.Future()
-        self._futures[service_id].set_result(True)
+        self._assigned.add(service_id)
+        future = self._futures.get(service_id)
+        if future is not None:
+            if not future.done():
+                future.set_result(True)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        future = loop.create_future()
+        future.set_result(True)
+        self._futures[service_id] = future
 
     def clear(self, service_id: str):
+        self._assigned.discard(service_id)
         if service_id in self._futures:
             future = self._futures.pop(service_id)
             if not future.done():
                 future.set_result(True)
 
     async def wait_for(self, service_id: str):
-        if service_id not in self._futures:
-            self._futures[service_id] = asyncio.Future()
-        await self._futures[service_id]
+        loop = asyncio.get_running_loop()
+        future = self._futures.get(service_id)
+        if future is None or future.get_loop() is not loop:
+            future = loop.create_future()
+            self._futures[service_id] = future
+        if service_id in self._assigned and not future.done():
+            future.set_result(True)
+        await future
 
 
 class PluginManagerService(Service):

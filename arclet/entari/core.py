@@ -484,6 +484,7 @@ class Entari(App):
         await le.publish(AccountUpdate(account, state))
 
     async def launch(self, manager: Launart):
+        le.utils.set_event_loop(asyncio.get_running_loop())
         for conn in self.connections:
             manager.add_component(conn)
 
@@ -508,12 +509,12 @@ class Entari(App):
         manager: Launart | None = None,
         *,
         loop: asyncio.AbstractEventLoop | None = None,
-        stop_signal: Iterable[signal.Signals] = (signal.SIGINT,),
+        stop_signal: Iterable[signal.Signals] = (signal.SIGINT, signal.SIGTERM),
     ):
         super().run(manager, loop=loop, stop_signal=stop_signal)
         if self._path_scale:
             del sys.path[self._path_scale[0] : self._path_scale[1]]
-        if EntariConfig.instance.path.exists():
+        if EntariConfig._inited and EntariConfig.instance._dirty and EntariConfig.instance.path.exists():
             EntariConfig.instance.save(apply_schema=self.gen_schema)
         log.core.info("Entari Shutdown.")
 
