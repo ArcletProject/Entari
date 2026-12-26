@@ -21,6 +21,7 @@ NAMES = {
     "user": User(id="789"),
     "member": Member(user=User(id="789")),
     "platform": "satori",
+    "adapter": "satori",
     "self_id": "456",
     "direct": ChannelType.DIRECT,
     "private": ChannelType.DIRECT,

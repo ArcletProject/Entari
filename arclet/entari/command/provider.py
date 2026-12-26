@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 import re
 from typing import Any, Literal, Union, get_args
@@ -6,7 +7,7 @@ from typing import Any, Literal, Union, get_args
 from arclet.alconna import Alconna, Arparma, Duplication, Empty, output_manager
 from arclet.alconna.builtin import generate_duplication
 from arclet.alconna.exceptions import SpecialOptionTriggered
-from arclet.letoderea import BLOCK, STOP, Contexts, Param, Propagator, Provider, post
+from arclet.letoderea import BLOCK, EVENT, STOP, Contexts, Param, Propagator, Provider, post
 from arclet.letoderea.exceptions import ProviderUnsatisfied
 from arclet.letoderea.provider import ProviderFactory
 from nepattern.util import CUnionType
@@ -104,77 +105,119 @@ class AlconnaSuppiler(Propagator):
     cmd: Alconna
 
     def __init__(
-        self, cmd: Alconna, cache: "LRU[str, asyncio.Future]", block: bool = True, skip_for_unmatch: bool = True
+        self, cmd: Alconna, cache: "LRU[Any, asyncio.Future]", block: bool = True, skip_for_unmatch: bool = True
     ):
         self.cmd = cmd
         self.cache = cache
         self.block = block
         self.skip_for_unmatch = skip_for_unmatch
 
+    def _make_cache_key(
+        self,
+        ctx: Contexts,
+        message: MessageChain,
+        origin: MessageObject | None,
+        session: Session | None,
+        in_execute: bool,
+    ) -> tuple[Any, ...]:
+        msg_digest = hashlib.blake2b(repr(message).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
+        platform = session.account.platform if session and session.account else None
+        self_id = session.account.self_id if session and session.account else None
+        channel_id = session.event.channel.id if session and session.event and session.event.channel else None
+        origin_id = origin.id if origin else None
+        exec_id = id(ctx[EVENT]) if (in_execute or origin_id is None) and EVENT in ctx else None
+        return (platform, self_id, channel_id, origin_id, self.cmd._hash, msg_digest, exec_id)
+
     async def supply(
         self,
+        ctx: Contexts,
         message: MessageChain,
         origin: MessageObject | None = None,
         session: Session | None = None,
         reply: Reply | None = None,
+        in_execute: bool = False,
     ):
-        source = origin.id if origin else str(message)
+        loop = asyncio.get_running_loop()
+        source = self._make_cache_key(ctx, message, origin, session, in_execute)
         if source in self.cache:
             future = self.cache[source]
-            if future.done():
-                res = future.result()
-            else:
-                res = await future
-            if res is None:
-                return STOP
-            return {"alc_result": res}
+            if future.get_loop() is loop:
+                if future.done():
+                    res = future.result()
+                else:
+                    res = await asyncio.shield(future)
+                if res is None:
+                    return STOP
+                return {"alc_result": res}
+            del self.cache[source]
 
-        fut = asyncio.Future()
+        fut = loop.create_future()
         self.cache[source] = fut
-        if session:
-            recv = await post(ev := CommandReceive(session, self.cmd, message, reply))
-            message = recv.value if recv else ev.content
-        with output_manager.capture(self.cmd.name) as cap:
-            output_manager.set_action(lambda x: x, self.cmd.name)
-            try:
-                _res = self.cmd.parse(message)
-            except Exception as e:
-                _res = Arparma(self.cmd._hash, message, False, error_info=e)
-            may_help_text: str | None = cap.get("output", None)
-        if not _res.head_matched:
-            fut.set_result(None)
-            return STOP
-        if not may_help_text and not _res.matched and self.skip_for_unmatch:
-            fut.set_result(None)
-            return BLOCK if self.block else STOP
-        if not may_help_text and _res.error_info:
-            may_help_text = repr(_res.error_info)
-        if session:
-            pres = await post(ev := CommandParse(session, self.cmd, _res))
-            _res = ev.result
-            if pres:
-                if isinstance(pres.value, Arparma):
-                    _res = pres.value
-                elif pres.value is False:
-                    fut.set_result(None)
-                    return BLOCK if self.block else STOP
-        msg = None
-        if _res.matched or not may_help_text:
-            res = CommandResult(self.cmd, _res, may_help_text)
-        elif session:
-            _t = str(_res.error_info) if isinstance(_res.error_info, SpecialOptionTriggered) else "error"
-            ores = await post(ev := CommandOutput(session, self.cmd, _t, may_help_text))
-            msg = MessageChain(ev.content)
-            if ores:
-                if ores.value is False:
-                    msg = None
-                elif isinstance(ores.value, str | MessageChain):
-                    msg = MessageChain(ores.value)
-            may_help_text = None
-            res = CommandResult(self.cmd, _res, may_help_text)
-        else:
-            res = CommandResult(self.cmd, _res, may_help_text)
-        fut.set_result(res)
+        msg: MessageChain | None = None
+        completed = False
+        try:
+            if session:
+                recv = await post(ev := CommandReceive(session, self.cmd, message, reply))
+                message = recv.value if recv else ev.content
+            with output_manager.capture(self.cmd.name) as cap:
+                output_manager.set_action(lambda x: x, self.cmd.name)
+                try:
+                    _res = self.cmd.parse(message)
+                except Exception as e:
+                    _res = Arparma(self.cmd._hash, message, False, error_info=e)
+                may_help_text: str | None = cap.get("output", None)
+            if not _res.head_matched:
+                fut.set_result(None)
+                completed = True
+                return STOP
+            if not may_help_text and not _res.matched and self.skip_for_unmatch:
+                fut.set_result(None)
+                completed = True
+                return BLOCK if self.block else STOP
+            if not may_help_text and _res.error_info:
+                may_help_text = repr(_res.error_info)
+            if session:
+                pres = await post(ev := CommandParse(session, self.cmd, _res))
+                _res = ev.result
+                if pres:
+                    if isinstance(pres.value, Arparma):
+                        _res = pres.value
+                    elif pres.value is False:
+                        fut.set_result(None)
+                        completed = True
+                        return BLOCK if self.block else STOP
+            if _res.matched or not may_help_text:
+                res = CommandResult(self.cmd, _res, may_help_text)
+            elif session:
+                _t = str(_res.error_info) if isinstance(_res.error_info, SpecialOptionTriggered) else "error"
+                ores = await post(ev := CommandOutput(session, self.cmd, _t, may_help_text))
+                msg = MessageChain(ev.content)
+                if ores:
+                    if ores.value is False:
+                        msg = None
+                    elif isinstance(ores.value, str | MessageChain):
+                        msg = MessageChain(ores.value)
+                may_help_text = None
+                res = CommandResult(self.cmd, _res, may_help_text)
+            else:
+                res = CommandResult(self.cmd, _res, may_help_text)
+            fut.set_result(res)
+            completed = True
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            raise
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+                fut.exception()
+            raise
+        finally:
+            if not completed:
+                if source in self.cache and self.cache[source] is fut:
+                    del self.cache[source]
+                if not fut.done():
+                    fut.cancel()
         # 先完成 future 再发送输出，发送失败时共享缓存的其他订阅者不会一直等待
         if msg and session:
             await session.send(msg)
@@ -250,18 +293,19 @@ class Assign(Propagator):
 
     async def check(self, alc_result: CommandResult):
         if self.value == _seminal:
-            if self.path == "$main" or self.or_not:
-                if not alc_result.result.components:
-                    return
-                return STOP
+            if self.path == "$main":
+                return None if not alc_result.result.components else STOP
+            if self.or_not and not alc_result.result.components:
+                return None
             if alc_result.result.query(self.path, "\1") == "\1":
                 return STOP
-        else:
-            if alc_result.result.query(self.path) != self.value:
-                return STOP
-            if self.or_not and alc_result.result.query(self.path) == Empty:
-                return
-            return STOP
+            return None
+        val = alc_result.result.query(self.path, Empty)
+        if val == self.value:
+            return None
+        if self.or_not and val == Empty:
+            return None
+        return STOP
 
     def compose(self):
         yield self.check, True, 80
