@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import AsyncExitStack
 from typing import TypeAlias, TypeVar, cast, overload
 from weakref import WeakValueDictionary
 
@@ -9,11 +10,11 @@ import arclet.letoderea as le
 from arclet.alconna import Alconna, Arg, Args, Arparma, CommandMeta, command_manager
 from arclet.alconna.tools.construct import AlconnaString, alconna_from_format
 from arclet.alconna.typing import TAValue
-from arclet.letoderea import EVENT, RESULT, Contexts, ExitState, Scope, Subscriber, make_event
+from arclet.letoderea import EVENT, RESULT, STACK, Contexts, ExitState, Scope, Subscriber, make_event
 from arclet.letoderea import on as listen
 from arclet.letoderea.provider import TProviders, get_providers
 from arclet.letoderea.utils import Result
-from nepattern import DirectPattern
+from satori.element import Text
 from tarina import LRU
 from tarina.trie import CharTrie
 
@@ -62,6 +63,36 @@ async def _after_execute(ctx: Contexts, session: Session | None = None):
         return Result(result)
 
 
+def _leading_text(message: MessageChain) -> str:
+    parts: list[str] = []
+    for elem in message:
+        if isinstance(elem, Text):
+            parts.append(elem.text)
+        else:
+            break
+    return "".join(parts).lstrip()
+
+
+def _has_shortcuts(cmd: Alconna) -> bool:
+    try:
+        shortcuts = command_manager.get_shortcut(cmd)
+        return bool(shortcuts)
+    except Exception:
+        return False
+
+
+def _extract_trie_keys(cmd: Alconna) -> list[str] | None:
+    if cmd.meta.fuzzy_match:
+        return None
+    try:
+        header = command_manager.require(cmd).command_header
+    except ValueError:
+        return None
+    if isinstance(header.content, set) and header.content and all(isinstance(k, str) and k for k in header.content):
+        return sorted(header.content)
+    return None
+
+
 class EntariCommands:
 
     def __init__(
@@ -73,13 +104,19 @@ class EntariCommands:
         ignore_prefix_filter: str | None = None,
     ):
         self.trie: CharTrie[list[str]] = CharTrie()
-        self.scope = Scope("entari.command")
+        self.scope = Scope.of("entari.command")
         self.block = block
-        self.judge = MessageJudges(need_notice_me, need_reply_me, use_config_prefix, ignore_prefix_filter)  # noqa: E501
+        self.judge = MessageJudges(
+            need_reply_me=need_reply_me,
+            need_notice_me=need_notice_me,
+            use_config_prefix=use_config_prefix,
+            ignore_prefix_filter=ignore_prefix_filter,
+        )
         self.subscribers = WeakValueDictionary[str, Subscriber]()
+        self._fallback_ids: set[str] = set()
         self._cache = {}
 
-        le.on(CommandExecute, self.execute)
+        self.scope.register(self.execute, event=CommandExecute)
 
     @property
     def all_helps(self) -> str:
@@ -89,18 +126,45 @@ class EntariCommands:
         return command_manager.get_command(name).get_help()
 
     async def execute(self, message: MessageChain, ctx: Contexts):
-        msg = str(message).lstrip()
-        if not msg:
+        if not message:
             return
-        subs = self.subscribers
-        if matches := list(self.trie.prefixes(msg)):
-            subs = {
-                sub_id: self.subscribers[sub_id]
-                for res in matches
-                for sub_id in res.value
-                if sub_id in self.subscribers and self.subscribers[sub_id].available
-            }
-        results = await asyncio.gather(*(sub.handle(ctx.copy(), inner=True) for sub in subs.values()))
+        head_text = _leading_text(message)
+        if not head_text and all(isinstance(elem, Text) for elem in message):
+            return
+        matched_ids: list[str] = []
+        seen: set[str] = set()
+        if head_text:
+            for res in self.trie.prefixes(head_text):
+                for sub_id in res.value:
+                    if sub_id not in seen and sub_id in self.subscribers and self.subscribers[sub_id].available:
+                        seen.add(sub_id)
+                        matched_ids.append(sub_id)
+        for sub_id, sub in list(self.subscribers.items()):
+            if sub_id in seen or not sub.available:
+                continue
+            if sub_id in self._fallback_ids:
+                seen.add(sub_id)
+                matched_ids.append(sub_id)
+                continue
+            try:
+                cmd = get_cmd(sub)
+            except ValueError:
+                continue
+            if _has_shortcuts(cmd):
+                seen.add(sub_id)
+                matched_ids.append(sub_id)
+        if not matched_ids:
+            return
+
+        async def _run_sub(sub: Subscriber):
+            sub_ctx = ctx.copy()
+            stack = AsyncExitStack()
+            sub_ctx[STACK] = stack
+            async with stack:
+                return await sub.handle(sub_ctx, inner=True)
+
+        subs = [self.subscribers[sid] for sid in matched_ids if sid in self.subscribers]
+        results = await asyncio.gather(*(_run_sub(sub) for sub in subs))
         for result in results:
             if result is ExitState.stop:
                 continue
@@ -148,9 +212,7 @@ class EntariCommands:
                         _command.formatter.add(_command)
                 except ValueError:
                     pass
-                key = _command.name + "".join(
-                    f" {arg.value.target}" for arg in _command.args if isinstance(arg.value, DirectPattern)
-                )
+                keys = _extract_trie_keys(_command)
                 if plg:
                     wpr = plg.dispatch(CommandDispatch).handle(providers=providers)
                     wpr._depth += 1 + getattr(wrapper, "_depth", 0)
@@ -162,7 +224,11 @@ class EntariCommands:
                     target = wpr(func)
                 target.propagate(AlconnaSuppiler(_command, self._cache.setdefault(_command._hash, LRU(10)), self.block))
                 target.propagate(_after_execute, priority=0)
-                self.trie.setdefault(key, []).append(target.id)
+                if keys is not None:
+                    for _key in keys:
+                        self.trie.setdefault(_key, []).append(target.id)
+                else:
+                    self._fallback_ids.add(target.id)
                 self.subscribers[target.id] = target
 
                 def _remove(_):
@@ -175,25 +241,25 @@ class EntariCommands:
                     else:
                         if id(_cmd) == id(record):
                             command_manager.delete(_cmd)
-                    self.trie[key].remove(target.id)  # type: ignore
-                    if not self.trie[key]:
-                        self.trie.pop(key, None)  # type: ignore
+                    self._fallback_ids.discard(target.id)
+                    if keys is not None:
+                        for _key in keys:
+                            if _key in self.trie and target.id in self.trie[_key]:
+                                self.trie[_key].remove(target.id)  # type: ignore
+                                if not self.trie[_key]:
+                                    self.trie.pop(_key, None)  # type: ignore
                     self.subscribers.pop(target.id, None)
+                    if not any(
+                        sub.get_propagator(AlconnaSuppiler).cmd._hash == _cmd._hash
+                        for sub in list(self.subscribers.values())
+                    ):
+                        self._cache.pop(_cmd._hash, None)
 
                 target._attach_disposes(_remove)
                 return target
 
             _command = cast(Alconna, cmd)
-            if not isinstance(cmd.command, str):
-                raise TypeError("Command name must be a string.")
-            keys = []
-            if not _command.prefixes:
-                keys.append(_command.command)
-            elif not all(isinstance(i, str) for i in _command.prefixes):
-                raise TypeError("Command prefixes must be a list of string.")
-            else:
-                for prefix in cast(list[str], _command.prefixes):
-                    keys.append(prefix + _command.command)
+            keys = _extract_trie_keys(_command)
 
             if plg:
                 wpr = plg.dispatch(CommandDispatch).handle(providers=providers)
@@ -207,8 +273,11 @@ class EntariCommands:
             target.propagate(AlconnaSuppiler(_command, self._cache.setdefault(_command._hash, LRU(10)), self.block))
             target.propagate(_after_execute, priority=0)
             self.subscribers[target.id] = target
-            for _key in keys:
-                self.trie.setdefault(_key, []).append(target.id)
+            if keys is not None:
+                for _key in keys:
+                    self.trie.setdefault(_key, []).append(target.id)
+            else:
+                self._fallback_ids.add(target.id)
 
             def _remove(_):
                 _cmd = get_cmd(_)
@@ -220,11 +289,19 @@ class EntariCommands:
                 else:
                     if id(_cmd) == id(record):
                         command_manager.delete(_cmd)
+                self._fallback_ids.discard(target.id)
                 self.subscribers.pop(target.id, None)
-                for _key in keys:
-                    self.trie[_key].remove(target.id)  # type: ignore
-                    if not self.trie[_key]:
-                        self.trie.pop(_key, None)  # type: ignore
+                if keys is not None:
+                    for _key in keys:
+                        if _key in self.trie and target.id in self.trie[_key]:
+                            self.trie[_key].remove(target.id)  # type: ignore
+                            if not self.trie[_key]:
+                                self.trie.pop(_key, None)  # type: ignore
+                if not any(
+                    sub.get_propagator(AlconnaSuppiler).cmd._hash == _cmd._hash
+                    for sub in list(self.subscribers.values())
+                ):
+                    self._cache.pop(_cmd._hash, None)
 
             target._attach_disposes(_remove)
             return target
@@ -315,6 +392,7 @@ def command_plugin(_):
         _commands.judge.need_notice_me = new_conf.need_notice_me
         _commands.judge.need_reply_me = new_conf.need_reply_me
         _commands.judge.use_config_prefix = new_conf.use_config_prefix
+        _commands.judge.ignore_prefix_checker = _commands.judge._checker(new_conf.ignore_prefix_filter)
         return True
 
 

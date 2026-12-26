@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 from typing import Any
 from typing_extensions import TypeVar, deprecated
 
@@ -29,7 +30,7 @@ T = TypeVar("T", default=Any)
 
 
 async def _after_execute(ctx: Contexts, session: Session | None = None):
-    result: str | MessageChain | _ExitException | None = ctx[RESULT]
+    result: str | MessageChain | AsyncGenerator[str | MessageChain | None, None] | _ExitException | None = ctx[RESULT]
     event = ctx[EVENT]
     if result is not None:
         if isinstance(result, _ExitException):
@@ -38,6 +39,12 @@ async def _after_execute(ctx: Contexts, session: Session | None = None):
                 if not isinstance(event, CommandExecute) and session:
                     await session.send(msg)
             return result
+        if isinstance(result, AsyncGenerator):
+            msg = None
+            async for msg in result:
+                if not isinstance(event, CommandExecute) and session and msg is not None:
+                    await session.send(msg)
+            return Result(msg)
         if not isinstance(event, CommandExecute) and session:
             await session.send(result)
         return Result(result)
@@ -78,6 +85,7 @@ class AlconnaPluginDispatcher(PluginDispatcher[T]):
             else:
                 if id(_cmd) == id(record):
                     command_manager.delete(_cmd)
+            self.cache.clear()
             del self.supplier.cmd
             del self.supplier
 

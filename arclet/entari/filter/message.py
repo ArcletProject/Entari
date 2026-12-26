@@ -54,21 +54,28 @@ class startswith(Propagator):
         return []
 
     async def before(self, ctx: Contexts, message: MessageChain):
+        if not message:
+            return STOP
         message = message.fork()
-        if message:
-            elem = message[0]
-            if isinstance(elem, Text) and (res := self.pattern.validate(elem.text)).success:
-                if self.include:
-                    message = MessageChain(Text(str(res.value())))
-                else:
-                    message[0] = Text(elem.text[len(str(res.value())) :].lstrip())
-            elif self.pattern.validate(elem).success:
-                if self.include:
-                    message = MessageChain(elem)
-                else:
-                    message.remove(elem)
+        elem = message[0]
+        if isinstance(elem, Text) and (res := self.pattern.validate(elem.text)).success:
+            if self.pattern.mode in (MatchMode.REGEX_MATCH, MatchMode.REGEX_CONVERT) and (
+                mat := self.pattern.regex_pattern.match(elem.text)
+            ):
+                matched_text = mat.group(0)
             else:
-                return STOP
+                matched_text = str(res.value())
+            if self.include:
+                message = MessageChain(Text(matched_text))
+            else:
+                message[0] = Text(elem.text[len(matched_text) :].lstrip())
+        elif self.pattern.validate(elem).success:
+            if self.include:
+                message = MessageChain(elem)
+            else:
+                message.remove(elem)
+        else:
+            return STOP
         if self.bind:
             return {f"$startswith_{self.bind}": message}
         if ITEM_MESSAGE_CONTENT in ctx:
@@ -109,21 +116,30 @@ class endswith(Propagator):
         return []
 
     async def before(self, ctx: Contexts, message: MessageChain):
+        if not message:
+            return STOP
         message = message.fork()
-        if message:
-            elem = message[-1]
-            if isinstance(elem, Text) and (res := self.pattern.validate(elem.text)).success:
-                if self.include:
-                    message = MessageChain(Text(str(res.value())))
-                else:
-                    message[-1] = Text(elem.text[: elem.text.rfind(str(res.value()))].rstrip())
-            elif self.pattern.validate(elem).success:
-                if self.include:
-                    message = MessageChain(elem)
-                else:
-                    message.remove(elem)
+        elem = message[-1]
+        if isinstance(elem, Text) and (res := self.pattern.validate(elem.text)).success:
+            if self.pattern.mode in (MatchMode.REGEX_MATCH, MatchMode.REGEX_CONVERT) and (
+                mat := self.pattern.regex_pattern.search(elem.text)
+            ):
+                matched_text = mat.group(0)
+                start = mat.start()
             else:
-                return STOP
+                matched_text = str(res.value())
+                start = elem.text.rfind(matched_text)
+            if self.include:
+                message = MessageChain(Text(matched_text))
+            else:
+                message[-1] = Text(elem.text[:start].rstrip())
+        elif self.pattern.validate(elem).success:
+            if self.include:
+                message = MessageChain(elem)
+            else:
+                message.remove(elem)
+        else:
+            return STOP
         if self.bind:
             return {f"$endswith_{self.bind}": message}
         if ITEM_MESSAGE_CONTENT in ctx:
