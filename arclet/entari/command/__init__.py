@@ -100,7 +100,23 @@ class EntariCommands:
                 for sub_id in res.value
                 if sub_id in self.subscribers and self.subscribers[sub_id].available
             }
-        results = await asyncio.gather(*(sub.handle(ctx.copy(), inner=True) for sub in subs.values()))
+            results = await asyncio.gather(*(sub.handle(ctx.copy(), inner=True) for sub in subs.values()))
+            if all(result is ExitState.stop or result is ExitState.block for result in results):
+                fallback = {}
+                for sub_id, sub in self.subscribers.items():
+                    if sub_id in subs or not sub.available:
+                        continue
+                    try:
+                        if command_manager.get_shortcut(get_cmd(sub)):
+                            fallback[sub_id] = sub
+                    except ValueError:
+                        continue
+                if fallback:
+                    results = await asyncio.gather(
+                        *(sub.handle(ctx.copy(), inner=True) for sub in fallback.values())
+                    )
+        else:
+            results = await asyncio.gather(*(sub.handle(ctx.copy(), inner=True) for sub in subs.values()))
         for result in results:
             if result is ExitState.stop:
                 continue
