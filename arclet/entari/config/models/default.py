@@ -1,3 +1,5 @@
+import functools
+import operator
 import os
 import sys
 from collections.abc import Callable
@@ -6,7 +8,7 @@ from dataclasses import field as _field
 from datetime import date, datetime
 from inspect import Signature
 from pathlib import Path
-from typing import Any, ForwardRef, TypeVar, get_args, overload
+from typing import Any, ForwardRef, Literal, TypeVar, get_args, overload
 from typing_extensions import dataclass_transform
 
 from tarina import generic_isinstance
@@ -67,12 +69,29 @@ class BasicConfModel:
             setattr(cls, "__entari_conf_extra__", extra)
 
 
+def _evaluate_forward_ref(ref: ForwardRef, types_namespace: dict[str, Any]) -> Any:
+    if hasattr(ref, "evaluate"):
+        return ref.evaluate(globals=types_namespace, locals=types_namespace)  # type: ignore[attr-defined]
+    return ref._evaluate(types_namespace, types_namespace, recursive_guard=frozenset())
+
+
 def _resolve_type(field_type: Any, types_namespace: dict[str, Any]) -> Any:
-    """解析字段类型，处理字符串类型引用"""
+    """解析字段类型，处理字符串引用、Python 3.14 ForwardRef 实例与嵌套泛型引用"""
     if isinstance(field_type, str):
-        return ForwardRef(field_type, is_argument=True, is_class=True)._evaluate(
-            types_namespace, types_namespace, recursive_guard=frozenset()
+        return _evaluate_forward_ref(
+            ForwardRef(field_type, is_argument=True, is_class=True),
+            types_namespace,
         )
+    if isinstance(field_type, ForwardRef):
+        return _evaluate_forward_ref(field_type, types_namespace)
+    orig = get_origin(field_type)
+    args = get_args(field_type)
+    if orig is not None and orig is not Literal and args:
+        resolved_args = tuple(_resolve_type(arg, types_namespace) for arg in args)
+        if resolved_args != args:
+            if origin_is_union(orig):
+                return functools.reduce(operator.or_, resolved_args)
+            return orig[resolved_args[0]] if len(resolved_args) == 1 else orig[resolved_args]
     return field_type
 
 

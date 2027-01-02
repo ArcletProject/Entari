@@ -103,6 +103,7 @@ class EntariConfig:
     _records: dict[str, set[_EnvReplaced]] = field(default_factory=dict, init=False)
     _root_plugin_keys: set[str] = field(default_factory=set, init=False)
     _extra_stems: dict[str, set[str]] = field(default_factory=dict, init=False)
+    _dirty: bool = field(default=False, init=False, repr=False)
 
     instance: ClassVar["EntariConfig"]
     _inited: ClassVar[bool] = False
@@ -121,7 +122,7 @@ class EntariConfig:
             ctx = {"env": GetattrDict(self.env_vars)}
 
             with path.open("r", encoding="utf-8") as f:
-                data = _loaders[end](f.read())
+                data = _loaders[end](f.read()) or {}
 
             records: set[_EnvReplaced] = set()
             if register:
@@ -145,7 +146,7 @@ class EntariConfig:
     def _load_root(self) -> dict[str, Any]:
         data = self.loader(self.path)
         if "entari" in data:
-            data = data["entari"]
+            data = data["entari"] or {}
         return data
 
     def dumper(self, path: Path, save_path: Path, data: dict, indent: int, apply_schema: bool):
@@ -172,8 +173,11 @@ class EntariConfig:
                     for part in parts[:-1]:
                         _, node = _resolve_record_key(node, part)
                     key, value = _resolve_record_key(node, parts[-1])
-                    if isinstance(value, str) and record.target and record.target in value:
-                        node[key] = value.replace(record.target, record.source)
+                    if isinstance(value, str):
+                        if record.target and record.target in value:
+                            node[key] = value.replace(record.target, record.source)
+                        elif record.target == "" and value == "":
+                            node[key] = record.source
                 except (KeyError, IndexError, TypeError):
                     continue
             ans, applied = _dumpers[end](origin, indent, schema_file)
@@ -250,13 +254,15 @@ class EntariConfig:
         return None
 
     def _reload_plugins(self, *, load_files: bool = True):
-        self.plugin_extra_files = self.plugin.get("$files", [])  # type: ignore
-        self.prelude_plugin = self.plugin.get("$prelude", [])  # type: ignore
+        self.plugin_extra_files = self.plugin.get("$files") or []  # type: ignore
+        self.prelude_plugin = self.plugin.get("$prelude") or []  # type: ignore
 
         for key in list(self.plugin.keys()):
             if key.startswith("$"):
                 continue
             value = self.plugin.pop(key)
+            if value is None:
+                value = {}
             if key.startswith("~"):
                 key = key[1:]
                 if "$disable" not in value or isinstance(value["$disable"], bool):
@@ -282,7 +288,7 @@ class EntariConfig:
             extra_plugins[entry] = sorted(stems)
 
         plugin_prefixes = {}
-        for item in self.plugin.get("$prefix", []):  # type: ignore
+        for item in self.plugin.get("$prefix") or []:  # type: ignore
             if "key" not in item or "plugins" not in item:
                 continue
             _prefixes = plugin_prefixes.setdefault(item["key"], [])
@@ -347,15 +353,17 @@ class EntariConfig:
         try:
             data = self.loader(self.path)
             if "entari" in data:
-                data = data["entari"]
-            basic = config_model_validate(BasicConfig, data.get("basic", {}))
-            plugin = data.get("plugins", {})
+                data = data["entari"] or {}
+            basic = config_model_validate(BasicConfig, data.get("basic") or {})
+            if (plugin := data.get("plugins")) is None:
+                plugin = data["plugins"] = {}
             self.basic = basic
             self._origin_data = data
             self.plugin = plugin
             self._root_plugin_keys = {key.lstrip("?~") for key in plugin if not key.startswith("$")}
             self._extra_stems = {}
             self._reload_plugins()
+            self._dirty = False
             return True
         except Exception:
             (
@@ -464,8 +472,8 @@ class EntariConfig:
 
     def dump(self, indent: int = 2, apply_schema: bool = False) -> dict[str, Any]:
         data = deepcopy(self._origin_data)
-        basic = data.get("basic", {})
-        plugins = data.get("plugins", {})
+        basic = data.get("basic") or {}
+        plugins = data.get("plugins") or {}
         if "log" not in basic and ("log_level" in basic or "log_ignores" in basic):
             basic["log"] = {}
             if "log_level" in basic:
@@ -475,12 +483,13 @@ class EntariConfig:
 
         if self.plugin_extra_files:
             for file in self.plugin_extra_files:
-                path = Path(file)
+                path = self._resolve_extra(file)
                 if path.is_file() and not path.name.endswith(".schema.json"):
-                    self.dumper(path, path, self._clean(plugins.pop(path.stem)), indent, apply_schema)
-                else:
+                    if path.stem in plugins:
+                        self.dumper(path, path, self._clean(plugins.pop(path.stem)), indent, apply_schema)
+                elif path.is_dir():
                     for _path in path.iterdir():
-                        if _path.is_file() and not _path.name.endswith(".schema.json"):
+                        if _path.is_file() and not _path.name.endswith(".schema.json") and _path.stem in plugins:
                             self.dumper(_path, _path, self._clean(plugins.pop(_path.stem)), indent, apply_schema)
         for key in list(plugins.keys()):
             if key.startswith("$"):
@@ -498,6 +507,7 @@ class EntariConfig:
     def save(self, path: str | os.PathLike[str] | None = None, indent: int = 2, apply_schema: bool = False):
         self.save_flag = True
         self.dumper(self.path, Path(path or self.path), self.dump(indent, apply_schema), indent, apply_schema)
+        self._dirty = False
 
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None, detach: bool = False) -> "EntariConfig":
@@ -544,6 +554,7 @@ class EntariConfig:
                 raise KeyError(f"Plugin Config {key} not found in config")
 
         def updater(target):
+            self._dirty = True
             nest_dict_update(plugin, config_model_dump(target))
             self.save()
             self.save_flag = False
@@ -570,13 +581,13 @@ class EntariConfig:
         schemas = {
             "basic": config_model_schema(BasicConfig, ref_root="/properties/basic/"), "plugins": {"type": "object", "description": "Plugin configurations", "properties": {"$prefix": {"description": "List of prefix config", "items": {"properties": {"key": {"description": "Prefix key", "title": "Key", "type": "string"}, "plugins": {"anyOf": [{"type": "string"}, {"items": {"type": "string", "description": "Plugin name"}, "type": "array", "uniqueItems": True}], "description": "List of plugins under the prefix, or select an item of $files to apply plugins", "title": "Plugins"}}, "required": ["key"], "title": "Prefix Config", "type": "object"}, "type": "array"}, "$prelude": {"type": "array", "items": {"type": "string", "description": "Plugin name"}, "description": "List of prelude plugins to load", "default": [], "uniqueItems": True}, "$files": {"type": "array", "items": {"type": "string", "description": "File path"}, "description": "List of configuration files to load", "default": [], "uniqueItems": True}, **plugins_properties}}, "adapters": {"type": "array", "description": "Adapter configurations", "items": {"type": "object", "description": "Adapter configuration", "properties": {"$path": {"type": "string", "description": "Adapter Module Path"}}, "required": ["$path"], "additionalProperties": True}}  # noqa: E501
         }
-        with open(f"{self.path.stem}.schema.json", "w", encoding="utf-8") as f:
+        with open(self.path.with_suffix(".schema.json"), "w", encoding="utf-8") as f:
             json.dump({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": schemas, "additionalProperties": False, "required": ["basic"]}, f, indent=2, ensure_ascii=False)  # noqa: E501
 
         # fmt: on
         # Generate schema for each file in $files
         for file in self.plugin_extra_files:
-            path = Path(file)
+            path = self._resolve_extra(file)
             if path.is_file() and not path.name.endswith(".schema.json"):
                 self._generate_extra_file_schema(path, plugin_map)
             elif path.is_dir():
@@ -649,7 +660,7 @@ def yaml_loader(text: str) -> dict:
     yaml = YAML()
     yaml.preserve_quotes = True
     yaml.indent(mapping=2, sequence=4, offset=2)
-    return yaml.load(StringIO(text))
+    return yaml.load(StringIO(text)) or {}
 
 
 @register_dumper("yaml", "yml")

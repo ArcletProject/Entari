@@ -1,5 +1,5 @@
 from abc import ABCMeta, abstractmethod
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, is_dataclass
 from typing import Any, Generic, TypeVar
 
 _config_model_actions: dict[type, type["ConfigModelAction"]] = {}
@@ -49,6 +49,31 @@ class ConfigModelAction(Generic[C], metaclass=ABCMeta):
         return cls
 
 
+_MUTATING_METHODS = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "pop",
+        "remove",
+        "clear",
+        "sort",
+        "reverse",
+        "update",
+        "setdefault",
+        "popitem",
+        "add",
+        "discard",
+    }
+)
+
+
+def _should_wrap_proxy(res: Any, origin_cls: type) -> bool:
+    return isinstance(res, (list, tuple, set, dict, origin_cls, *_config_model_actions)) or (  # noqa: UP038
+        is_dataclass(res) and not isinstance(res, type)
+    )
+
+
 class Proxy:
     def __init__(self, origin, updater):
         self.__origin = origin
@@ -56,13 +81,20 @@ class Proxy:
 
     def __getattr__(self, item):
         res = getattr(self.__origin, item)
-        if isinstance(res, (list, tuple, set, dict, self.__origin.__class__)):  # noqa: UP038
+        if item in _MUTATING_METHODS and callable(res) and isinstance(self.__origin, (list, dict, set)):  # noqa: UP038
+            def _wrapped(*args, **kwargs):
+                out = res(*args, **kwargs)
+                self.__updater()
+                return out
+
+            return _wrapped
+        if _should_wrap_proxy(res, self.__origin.__class__):
             return Proxy(res, self.__updater)
         return res
 
     def __getitem__(self, item):
         res = self.__origin[item]
-        if isinstance(res, (list, tuple, set, dict, self.__origin.__class__)):  # noqa: UP038
+        if _should_wrap_proxy(res, self.__origin.__class__):
             return Proxy(res, self.__updater)
         return res
 
@@ -75,6 +107,10 @@ class Proxy:
 
     def __setitem__(self, key, value):
         self.__origin[key] = value
+        self.__updater()
+
+    def __delitem__(self, key):
+        del self.__origin[key]
         self.__updater()
 
     def __repr__(self):
