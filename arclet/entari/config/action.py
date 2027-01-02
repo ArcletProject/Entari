@@ -82,6 +82,7 @@ class Proxy:
     def __getattr__(self, item):
         res = getattr(self.__origin, item)
         if item in _MUTATING_METHODS and callable(res) and isinstance(self.__origin, (list, dict, set)):  # noqa: UP038
+
             def _wrapped(*args, **kwargs):
                 out = res(*args, **kwargs)
                 self.__updater()

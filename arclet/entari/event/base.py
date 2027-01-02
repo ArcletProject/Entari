@@ -315,7 +315,6 @@ class MessageEvent(SatoriEvent):
 
     content: MessageChain
     quote: Quote | None = None
-    _is_notice_me: bool | None = None
 
     providers = [ReplyProvider]
 
@@ -342,17 +341,16 @@ class MessageEvent(SatoriEvent):
                 reply = context[ITEM_MESSAGE_REPLY] = Reply(self.quote, mo)
         is_reply_me = _is_reply_me(reply, self.account) if reply else False
         context["is_reply_me"] = is_reply_me
-        if self._is_notice_me is None:
-            if is_reply_me and self.content and isinstance(self.content[0], Text):
-                text = self.content[0].text.lstrip()
-                if not text:
-                    self.content.pop(0)
-                else:
-                    self.content[0] = Text(text)
-            self._is_notice_me = _is_notice_me(self.content, self.account)
-            if self._is_notice_me:
-                self.content = _remove_notice_me(self.content, self.account)
-        context["is_notice_me"] = self._is_notice_me or bool(self.channel and self.channel.type is ChannelType.DIRECT)
+        if is_reply_me and self.content and isinstance(self.content[0], Text):
+            text = self.content[0].text.lstrip()
+            if not text:
+                self.content.pop(0)
+            else:
+                self.content[0] = Text(text)
+        is_notice_me = _is_notice_me(self.content, self.account)
+        context["is_notice_me"] = is_notice_me or bool(self.channel and self.channel.type is ChannelType.DIRECT)
+        if is_notice_me:
+            self.content = _remove_notice_me(self.content, self.account)
         context[ITEM_MESSAGE_CONTENT] = self.content
 
 

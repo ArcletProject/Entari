@@ -287,6 +287,7 @@ class Session(Generic[TEvent]):
         timeout_message: str | Iterable[str | Element] = "等待超时",
         block: bool = True,
         priority: int = 15,
+        keep_session: bool = True,
     ) -> T | None:
         """处理当前会话的下一次输入并返回
 
@@ -297,7 +298,8 @@ class Session(Generic[TEvent]):
             timeout_message: 超时后发送的消息
             block: 是否阻塞后续的消息传递
             priority: 消息处理优先级，数值越小优先级越高，默认为 15
-
+            keep_session: 是否保持 handler 处理时仍然在当前会话中，默认为 True；
+                否则需要 handler 自己判断输入是否需要处理
         Returns:
             T | None: 回复的内容，若超时则返回 None
         """
@@ -310,6 +312,7 @@ class Session(Generic[TEvent]):
         timeout_message: str | Iterable[str | Element] = "等待超时",
         block: bool = True,
         priority: int = 15,
+        keep_session: bool = True,
     ):
         if not args:
             handler, message = None, None
@@ -338,7 +341,8 @@ class Session(Generic[TEvent]):
             return content
 
         sub = on(MessageCreatedEvent, handler or _waiter, priority=priority)
-        sub.propagate(_same_session, prepend=True, priority=0)
+        if keep_session:
+            sub.propagate(_same_session, prepend=True, priority=30)
         step = step_out(priority=priority, block=block)(sub)
         try:
             result = await step.wait(timeout=timeout)

@@ -103,7 +103,8 @@ class BasicConfig(BasicConfModel):
         default_factory=dict, description="超级用户配置，键为平台名称，值为该平台的超级用户 ID 列表"
     )
     stop_signals: list[int | str] = model_field(
-        default_factory=lambda: ["SIGINT", "SIGTERM"], description="应用停止信号列表，支持多个信号（如 ['SIGINT', 'SIGTERM']）"
+        default_factory=lambda: ["SIGINT", "SIGTERM"],
+        description="应用停止信号列表，支持多个信号（如 ['SIGINT', 'SIGTERM']）",
     )
 
     def __post_init__(self):

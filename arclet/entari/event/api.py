@@ -40,15 +40,15 @@ async def send_req_gather(req: SendRequest, context: Contexts):
             ch = req.session.channel
         except RuntimeError:
             pass
-    if ch and ch.id == req.channel:
-        context[ITEM_CHANNEL] = ch
-    else:
+    if not ch or ch.id != req.channel:
         try:
-            context[ITEM_CHANNEL] = await req.account.channel_get(req.channel)
+            ch = await req.account.channel_get(req.channel)
         except ActionFailed:
-            context[ITEM_CHANNEL] = Channel(
-                req.channel, ChannelType.DIRECT if req.channel.startswith("private:") else ChannelType.TEXT
+            ch = Channel(
+                req.channel,
+                ChannelType.DIRECT if req.channel.startswith("private:") else ChannelType.TEXT,
             )
+        context[ITEM_CHANNEL] = ch
 
 
 @dataclass
@@ -76,15 +76,15 @@ async def send_resp_gather(resp: SendResponse, context: Contexts):
             ch = resp.session.channel
         except RuntimeError:
             pass
-    if ch and ch.id == resp.channel:
-        context[ITEM_CHANNEL] = ch
-    else:
+    if not ch or ch.id != resp.channel:
         try:
-            context[ITEM_CHANNEL] = await resp.account.channel_get(resp.channel)
+            ch = await resp.account.channel_get(resp.channel)
         except ActionFailed:
-            context[ITEM_CHANNEL] = Channel(
-                resp.channel, ChannelType.DIRECT if resp.channel.startswith("private:") else ChannelType.TEXT
+            ch = Channel(
+                resp.channel,
+                ChannelType.DIRECT if resp.channel.startswith("private:") else ChannelType.TEXT,
             )
+        context[ITEM_CHANNEL] = ch
 
 
 @dataclass
