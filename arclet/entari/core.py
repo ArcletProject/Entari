@@ -61,6 +61,16 @@ from .plugin.service import plugin_service
 from .session import EntariProtocol, Session
 
 
+def to_signal(value: str | int) -> signal.Signals:
+    if isinstance(value, str):
+        try:
+            return signal.Signals[value.upper()]
+        except KeyError:
+            value = int(value)
+
+    return signal.Signals(value)
+
+
 class ApiProtocolProvider(Provider[ApiProtocol]):
     async def __call__(self, context: Contexts):
         if account := context.get(ITEM_ACCOUNT):
@@ -484,7 +494,6 @@ class Entari(App):
         await le.publish(AccountUpdate(account, state))
 
     async def launch(self, manager: Launart):
-        le.utils.set_event_loop(asyncio.get_running_loop())
         for conn in self.connections:
             manager.add_component(conn)
 
@@ -511,7 +520,17 @@ class Entari(App):
         loop: asyncio.AbstractEventLoop | None = None,
         stop_signal: Iterable[signal.Signals] = (signal.SIGINT, signal.SIGTERM),
     ):
-        super().run(manager, loop=loop, stop_signal=stop_signal)
+        le.utils.set_event_loop(it(asyncio.AbstractEventLoop))
+        _stop_signal = list(stop_signal)
+        try:
+            _stop_signal.extend(to_signal(x) for x in self.config.basic.stop_signals)
+            _stop_signal = list(set(_stop_signal))
+        except Exception as e:
+            log.core.warning(f"Failed to parse stop signals from config {self.config.basic.stop_signals}: {e!r}")
+        if not _stop_signal:
+            log.core.error("No valid stop signals found.")
+            return
+        super().run(manager, loop=loop, stop_signal=tuple(_stop_signal))
         if self._path_scale:
             del sys.path[self._path_scale[0] : self._path_scale[1]]
         if EntariConfig._inited and EntariConfig.instance._dirty and EntariConfig.instance.path.exists():
@@ -614,4 +633,3 @@ def on_stage(stage: Literal["preparing", "prepared", "blocking"] = "prepared", i
 
 
 global_providers.extend([EntariProvider(), LaunartProvider(), ServiceProviderFactory()])  # type: ignore
-le.utils.set_event_loop(it(asyncio.AbstractEventLoop))
