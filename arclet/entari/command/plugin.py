@@ -43,6 +43,36 @@ async def _after_execute(ctx: Contexts, session: Session | None = None):
         return Result(result)
 
 
+def _delete_command(command: Alconna) -> None:
+    """从 command_manager 删除命令，并恢复同名命令的名字表映射
+
+    Alconna 的 `delete` 会无条件删除 `namespace[name]`，而暂存重载期间新旧命令同名共存时，
+    新命令只被加入旧命令的 formatter，并未写入名字表；旧命令 dispose 删除后需要把名字表交给
+    仍存在于管理器中的同名命令（例如新版本命令）。另外暂存失败回滚时，被删除的新命令可能并非
+    名字表当前指向的命令，删除后需要恢复原命令。
+    """
+    try:
+        record = command_manager._resolve(command._hash)
+    except KeyError:
+        return
+    if id(command) != id(record):
+        return
+    path = command.path
+    try:
+        canonical = command_manager.get_command(path)
+    except ValueError:
+        canonical = None
+    candidates = [cmd for cmd in command_manager.get_commands() if cmd.path == path and cmd is not command]
+    command_manager.delete(command)
+    if canonical is not None and canonical is not command:
+        replacement = canonical
+    elif candidates:
+        replacement = candidates[0]
+    else:
+        return
+    command_manager.register(replacement)
+
+
 class _ExecuteDispatcher(PluginDispatcher[str | MessageChain]):
     def __init__(self, plugin: Plugin, supplier: AlconnaSuppiler):
         super().__init__(plugin, CommandExecute)
@@ -70,14 +100,7 @@ class AlconnaPluginDispatcher(PluginDispatcher[T]):
         @plugin.collect
         def dispose():
             _cmd = self.supplier.cmd
-            # if returned, it means the subscriber is already staged reload.
-            try:
-                record = command_manager._resolve(_cmd._hash)
-            except KeyError:
-                pass
-            else:
-                if id(_cmd) == id(record):
-                    command_manager.delete(_cmd)
+            _delete_command(_cmd)
             del self.supplier.cmd
             del self.supplier
 
