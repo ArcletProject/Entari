@@ -7,7 +7,7 @@ from types import MethodType
 from typing import Any, Generic, NoReturn, cast, overload
 from typing_extensions import TypeVar
 
-from arclet.letoderea import STOP, defer, es, step_out
+from arclet.letoderea import STOP, es, on, step_out
 from satori import ChannelType, Quote
 from satori.client.account import Account
 from satori.client.protocol import ApiProtocol
@@ -70,6 +70,18 @@ STATIC_METHODS = frozenset(
         "message_create",
     }
 )
+
+
+def _build_message_chain(content: str | Iterable[str | Element]) -> MessageChain:
+    if isinstance(content, str):
+        return (
+            MessageChain(content)
+            if EntariConfig._inited and not EntariConfig.instance.basic.str_as_message
+            else MessageChain.of(content)
+        )
+    return MessageChain(content)
+
+
 ITERATOR_METHODS = frozenset(
     {
         "guild_list",
@@ -102,15 +114,16 @@ class EntariProtocol(ApiProtocol):
 
                     @wraps(old_func)
                     async def _iter(token: str | None):
-                        arguments["next_token"] = token
+                        call_args = {**arguments, "next_token": token}
                         try:
-                            if result := await es.post(APIRequest(self.account, _func.__name__, arguments)):
+                            if result := await es.post(APIRequest(self.account, _func.__name__, call_args)):
                                 ans = result.value
                             else:
                                 ans = await old_func(token)
                         except Exception as e:
-                            await es.publish(APIResponse(self.account, _func.__name__, arguments, False, e))
+                            await es.publish(APIResponse(self.account, _func.__name__, call_args, False, e))
                             raise
+                        await es.publish(APIResponse(self.account, _func.__name__, call_args, True, ans))
                         return ans
 
                     page_result.func = _iter
@@ -135,14 +148,15 @@ class EntariProtocol(ApiProtocol):
                 return ans
             setattr(self, name, wrapper)
 
-    async def send_message(self, channel: str | Channel, message: str | Iterable[str | Element], at_sender: At | None = None, reply_to: Quote | None = None, referrer: dict[str, Any] | None = None) -> list[MessageObject]:  # noqa: E501
+    async def send_message(self, channel: str | Channel, message: str | Iterable[str | Element], referrer: dict[str, Any] | None = None, *, at_sender: At | None = None, reply_to: Quote | None = None) -> list[MessageObject]:  # noqa: E501
         """发送消息。返回一个 `MessageReceipt` 对象构成的数组。
 
-        Args:            channel (str | Channel): 要发送的频道 ID
+        Args:
+            channel (str | Channel): 要发送的频道 ID
             message (str | Iterable[str | Element]): 要发送的消息
+            referrer (dict[str, Any] | None): 消息来源信息，默认为 None
             at_sender (At | None): 是否 @ 发送者，默认为 None
             reply_to (Quote | None): 是否作为回复发送，默认为 None
-            referrer (dict[str, Any] | None): 消息来源信息，默认为 None
 
         Returns:
             list[MessageReceipt]: `MessageReceipt` 对象构成的数组
@@ -150,15 +164,15 @@ class EntariProtocol(ApiProtocol):
         channel_id = channel.id if isinstance(channel, Channel) else channel
         return await self.message_create(channel_id=channel_id, content=message, at_sender=at_sender, reply_to=reply_to, referrer=referrer)  # noqa: E501
 
-    async def send_private_message(self, user: str | User, message: str | Iterable[str | Element], at_sender: At | None = None, reply_to: Quote | None = None, referrer: dict[str, Any] | None = None) -> list[MessageObject]:  # noqa: E501
+    async def send_private_message(self, user: str | User, message: str | Iterable[str | Element], referrer: dict[str, Any] | None = None, *, at_sender: At | None = None, reply_to: Quote | None = None) -> list[MessageObject]:  # noqa: E501
         """发送私聊消息。返回一个 `MessageReceipt` 对象构成的数组。
 
         Args:
             user (str | User): 要发送的用户 ID
             message (str | Iterable[str | Element]): 要发送的消息
+            referrer (dict[str, Any] | None): 消息来源信息，默认为 None
             at_sender (At | None): 是否 @ 发送者，默认为 None
             reply_to (Quote | None): 是否作为回复发送，默认为 None
-            referrer (dict[str, Any] | None): 消息来源信息，默认为 None
 
         Returns:
             list[MessageReceipt]: `MessageReceipt` 对象构成的数组
@@ -166,6 +180,14 @@ class EntariProtocol(ApiProtocol):
         user_id = user.id if isinstance(user, User) else user
         channel = await self.user_channel_create(user_id=user_id)
         return await self.message_create(channel_id=channel.id, content=message, at_sender=at_sender, reply_to=reply_to, referrer=referrer)  # noqa: E501
+
+    async def update_message(self, channel: str | Channel, message_id: str, message: str | Iterable[str | Element]) -> None:  # noqa: E501
+        channel_id = channel.id if isinstance(channel, Channel) else channel
+        msg = _build_message_chain(message)
+        for btn in select(msg.content, Button):
+            if btn.type != "link" and not btn.id:
+                btn.id = secrets.token_urlsafe(16)
+        await self.message_update(channel_id=channel_id, message_id=message_id, content=str(msg))
 
     async def message_create(self, channel_id: str, content: str | Iterable[str | Element], at_sender: At | None = None, reply_to: Quote | None = None, referrer: dict[str, Any] | None = None) -> list[MessageObject]:  # noqa: E501
         """发送消息。返回一个 `MessageReceipt` 对象构成的数组。
@@ -180,15 +202,7 @@ class EntariProtocol(ApiProtocol):
         Returns:
             list[MessageReceipt]: `MessageReceipt` 对象构成的数组
         """
-        msg: MessageChain
-        if isinstance(content, str):
-            msg = (
-                MessageChain(content)
-                if EntariConfig._inited and not EntariConfig.instance.basic.str_as_message
-                else MessageChain.of(content)
-            )
-        else:
-            msg = MessageChain(content)
+        msg = _build_message_chain(content)
         if at_sender:
             msg.insert(0, at_sender)
         if reply_to:
@@ -229,11 +243,11 @@ class Session(Generic[TEvent]):
     def __init__(self, account: Account, event: TEvent):
         self.account = cast(Account[EntariProtocol], account)
         self.event = event
-        self.referrer = event.referrer or {}
+        self.referrer = dict(event.referrer) if event.referrer else {}
         self.referrer["source"] = self.event
         self.type = event.type
         self._content = None
-        if isinstance(event, MessageEvent):
+        if isinstance(event, MessageEvent) and event.message:
             self._content = MessageChain(event.message.message)
         self.reply: Reply | None = None
 
@@ -309,22 +323,27 @@ class Session(Generic[TEvent]):
         if message:
             await self.send(message)
 
-        if handler:
-            step = step_out(MessageCreatedEvent, handler, block=block, priority=priority)
-        else:
+        async def _same_session(session: Session[MessageCreatedEvent]):
+            if (session.account.platform, session.account.self_id) != (self.account.platform, self.account.self_id):
+                return STOP
+            if not self.event.user or self.event.user.id != session.user.id:
+                return STOP
+            if self.event.channel:
+                if session.channel.id != self.event.channel.id:
+                    return STOP
+            elif session.channel.type != ChannelType.DIRECT:
+                return STOP
 
-            async def waiter(content: MessageChain, session: Session[MessageCreatedEvent]):
-                if self.event.user and self.event.user.id == session.event.user.id:
-                    if session.event.channel.type == ChannelType.DIRECT:
-                        return content
-                    if self.event.channel and session.event.channel.id == self.event.channel.id:
-                        return content
+        async def _waiter(content: MessageChain):
+            return content
 
-            waiter.__annotations__ = {"content": MessageChain, "session": self.__class__}
-
-            step = step_out(MessageCreatedEvent, waiter, block=block, priority=priority)
-        defer(step.dispose)
-        result = await step.wait(timeout=timeout)
+        sub = on(MessageCreatedEvent, handler or _waiter, priority=priority)
+        sub.propagate(_same_session, prepend=True, priority=0)
+        step = step_out(priority=priority, block=block)(sub)
+        try:
+            result = await step.wait(timeout=timeout)
+        finally:
+            step.dispose()
         if result is None:
             if timeout_message:
                 await self.send(timeout_message)
@@ -417,7 +436,8 @@ class Session(Generic[TEvent]):
         """
         if not self.event.channel:
             raise RuntimeError("Event has no Channel context!")
-        return await self.account.protocol.send_message(self.event.channel.id, message,  *self._resolve(at_sender, reply_to), referrer=self.referrer)  # noqa: E501
+        at, reply = self._resolve(at_sender, reply_to)
+        return await self.account.protocol.send_message(self.event.channel.id, message, referrer=self.referrer, at_sender=at, reply_to=reply)  # noqa: E501
 
     async def send_message(self, message: str | Iterable[str | Element], at_sender: bool = False, reply_to: bool = False) -> list[MessageObject]:  # noqa: E501
         """发送消息。返回一个 `MessageObject` 对象构成的数组。
@@ -432,7 +452,8 @@ class Session(Generic[TEvent]):
         """
         if not self.event.channel:
             raise RuntimeError("Event has no Channel context!")
-        return await self.account.protocol.send_message(self.event.channel.id, message,  *self._resolve(at_sender, reply_to), referrer=self.referrer)  # noqa: E501
+        at, reply = self._resolve(at_sender, reply_to)
+        return await self.account.protocol.send_message(self.event.channel.id, message, referrer=self.referrer, at_sender=at, reply_to=reply)  # noqa: E501
 
     async def send_private_message(self, message: str | Iterable[str | Element], user_id: str | None = None, at_sender: bool = False, reply_to: bool = False) -> list[MessageObject]:  # noqa: E501
         """发送私聊消息。返回一个 `MessageObject` 对象构成的数组。
@@ -447,7 +468,8 @@ class Session(Generic[TEvent]):
             list[MessageReceipt]: `MessageReceipt` 对象构成的数组
         """
         channel = await self.user_channel_create(user_id)
-        return await self.account.protocol.send_message(channel.id, message,  *self._resolve(at_sender, reply_to), referrer=self.referrer)  # noqa: E501
+        at, reply = self._resolve(at_sender, reply_to)
+        return await self.account.protocol.send_message(channel.id, message, referrer=self.referrer, at_sender=at, reply_to=reply)  # noqa: E501
 
     # fmt: on
 

@@ -33,9 +33,15 @@ before_send_pub = define(SendRequest, name="entari.event/before_send")
 async def send_req_gather(req: SendRequest, context: Contexts):
     context[ITEM_ACCOUNT] = req.account
     context[ITEM_MESSAGE_CONTENT] = req.message
+    ch = None
     if req.session:
         context[ITEM_SESSION] = req.session
-        context[ITEM_CHANNEL] = req.session.channel
+        try:
+            ch = req.session.channel
+        except RuntimeError:
+            pass
+    if ch and ch.id == req.channel:
+        context[ITEM_CHANNEL] = ch
     else:
         try:
             context[ITEM_CHANNEL] = await req.account.channel_get(req.channel)
@@ -63,9 +69,15 @@ async def send_resp_gather(resp: SendResponse, context: Contexts):
     context[ITEM_ACCOUNT] = resp.account
     context[ITEM_MESSAGE_CONTENT] = resp.message
     context["$resp_result"] = resp.result
+    ch = None
     if resp.session:
         context[ITEM_SESSION] = resp.session
-        context[ITEM_CHANNEL] = resp.session.channel
+        try:
+            ch = resp.session.channel
+        except RuntimeError:
+            pass
+    if ch and ch.id == resp.channel:
+        context[ITEM_CHANNEL] = ch
     else:
         try:
             context[ITEM_CHANNEL] = await resp.account.channel_get(resp.channel)

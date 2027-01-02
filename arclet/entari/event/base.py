@@ -7,7 +7,8 @@ from satori import ChannelType
 from satori import Event as OriginEvent
 from satori.client import Account
 from satori.const import EventType
-from satori.element import At, Author, Quote, Text, select
+from satori.element import At, Author, Quote, Text
+from satori.exception import ActionFailed
 from satori.model import (
     ArgvInteraction,
     ButtonInteraction,
@@ -38,7 +39,7 @@ D = TypeVar("D")
 def _is_reply_me(reply: Reply, account: Account):
     if reply.origin.user:
         return reply.origin.user.id == account.self_id
-    if authors := select(reply.quote, Author):
+    if authors := [elem for elem in reply.quote.children if isinstance(elem, Author)]:
         return any(author.id == account.self_id for author in authors)
     return False
 
@@ -314,12 +315,13 @@ class MessageEvent(SatoriEvent):
 
     content: MessageChain
     quote: Quote | None = None
+    _is_notice_me: bool | None = None
 
     providers = [ReplyProvider]
 
     def __init__(self, account: Account, origin: OriginEvent):
         super().__init__(account, origin)
-        self.content = MessageChain(self.message.message)
+        self.content = MessageChain(self.message.message) if self.message else MessageChain()
         if self.content.has(Quote):
             self.quote = self.content.get_first(Quote)
             self.content = self.content.exclude(Quote)
@@ -328,27 +330,29 @@ class MessageEvent(SatoriEvent):
         await super().gather(context)
         reply = None
         if self.quote and self.quote.id:
+            mo = None
             if self.quote.children:
                 mo = MessageObject.from_elements(self.quote.id, self.quote.children)
-            else:
-                mo = await self.account.protocol.message_get(self.channel.id, self.quote.id)
-            reply = context[ITEM_MESSAGE_REPLY] = Reply(self.quote, mo)
-        if not reply:
-            is_reply_me = False
-        else:
-            is_reply_me = _is_reply_me(reply, self.account)
+            elif self.channel:
+                try:
+                    mo = await self.account.protocol.message_get(self.channel.id, self.quote.id)
+                except ActionFailed:
+                    pass
+            if mo is not None:
+                reply = context[ITEM_MESSAGE_REPLY] = Reply(self.quote, mo)
+        is_reply_me = _is_reply_me(reply, self.account) if reply else False
         context["is_reply_me"] = is_reply_me
-        if is_reply_me and self.content and isinstance(self.content[0], Text):
-            text = self.content[0].text.lstrip()
-            if not text:
-                self.content.pop(0)
-            else:
-                self.content[0] = Text(text)
-        is_notice_me = context["is_notice_me"] = _is_notice_me(self.content, self.account)
-        if is_notice_me:
-            self.content = _remove_notice_me(self.content, self.account)
-        if self.channel.type is ChannelType.DIRECT:
-            context["is_notice_me"] = True
+        if self._is_notice_me is None:
+            if is_reply_me and self.content and isinstance(self.content[0], Text):
+                text = self.content[0].text.lstrip()
+                if not text:
+                    self.content.pop(0)
+                else:
+                    self.content[0] = Text(text)
+            self._is_notice_me = _is_notice_me(self.content, self.account)
+            if self._is_notice_me:
+                self.content = _remove_notice_me(self.content, self.account)
+        context["is_notice_me"] = self._is_notice_me or bool(self.channel and self.channel.type is ChannelType.DIRECT)
         context[ITEM_MESSAGE_CONTENT] = self.content
 
 
@@ -413,16 +417,25 @@ class InteractionCommandMessageEvent(InteractionCommandEvent, MessageEvent):
 MAPPING: dict[str, type[SatoriEvent]] = {}
 
 for cls in gen_subclass(SatoriEvent):
-    if hasattr(cls, "type"):
+    if "type" in cls.__dict__:
         typ = cls.type.value if isinstance(cls.type, EventType) else cls.type
         MAPPING[typ] = cls
         define(cls, name=typ)
+
+define(InteractionCommandArgvEvent)
+define(InteractionCommandMessageEvent)
 
 
 INTERNAL_ADDITIONAL_HANDLERS: list[Callable[[str, str, dict[str, Any]], type[SatoriEvent] | None]] = []
 
 
 def event_parse(account: Account, event: OriginEvent):
+    if event.type == EventType.INTERACTION_COMMAND:
+        if event.argv is not None:
+            return InteractionCommandArgvEvent(account, event)
+        if event.message is not None:
+            return InteractionCommandMessageEvent(account, event)
+        return InteractionCommandEvent(account, event)
     constructor_cls = MAPPING.get(event.type)
     if (constructor_cls is None or event.type == EventType.INTERNAL) and event._type and event._data:
         found = next((h(event.type, event._type, event._data) for h in INTERNAL_ADDITIONAL_HANDLERS), None)
